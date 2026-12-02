@@ -18,6 +18,9 @@ or automatically for a few Critical alerts. Run it as Administrator.
 
 - **Respond…** on an incident or alert lists the actions that fit the evidence, with the exact command. Ticked actions wait on the
   **Response** page until you press **Approve & run**.
+- **IP Blocklist** page lists every IP MiniSOC currently blocks (automatic or by hand) with when it was blocked and when it expires.
+  **Block IP…** blocks an IP you type (same safety checks; an IP already on the list is refused), **Unblock selected** removes the
+  firewall rule. Like **Approve & run**, nothing is executed while auto-response is in Dry-run.
 - **Auto-response** (Tuning page: On / Dry-run / Off, **default Dry-run** - it only logs what it would do until you switch it On)
   acts immediately, without approval, only on **Critical** alerts of:
   `SHADOW_COPY_DELETION` → kill the parent process + isolate · `MASS_FILE_ACTIVITY` / `RANSOM_NOTE` → kill + isolate ·
@@ -75,7 +78,7 @@ Alerts → select → **Allowlist…** (e.g. rule `LOLBIN_ABUSE`, field `command
 Sysmon noise is tuned in `sysmonconfig-minisoc.xml`, then re-run `install_sysmon.bat`.
 
 ## Testing
-`python -m unittest test_detection test_features test_response` (94 tests; runs on any OS — Windows APIs and commands are faked).
+`python -m unittest test_detection test_features test_response` (97 tests; runs on any OS — Windows APIs and commands are faked).
 
 ## Data
 `%LOCALAPPDATA%\MiniSOC2\minisoc.db` (SQLite, WAL mode). Retention default 30 days; events linked to an alert are kept.
