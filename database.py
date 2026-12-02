@@ -504,6 +504,12 @@ def expired_blocks():
     return rows("SELECT * FROM response_requests WHERE status='Executed' AND expires_utc!='' AND expires_utc<=?", (now(),))
 
 
+def active_blocks():
+    """Executed, not yet undone / expired IP blocks (the blocklist)."""
+    return [r for r in rows("SELECT * FROM response_requests WHERE status='Executed' AND plan_json LIKE '%block_ip%' ORDER BY id DESC")
+            if json.loads(r['plan_json'] or '{}').get('action') == 'block_ip']
+
+
 # ----------------------------------------------------------------------------- tuning
 def allowlist():
     return rows('SELECT * FROM allowlist ORDER BY id DESC')

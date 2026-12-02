@@ -622,6 +622,19 @@ def run_request(rid):
     return status
 
 
+def block_ip_manual(ip, reason=''):
+    """Blocklist page: block an IP typed by the user. Goes through the same request record as any approved action."""
+    ip = check_ip(ip)
+    if any(json.loads(r['plan_json'])['params'].get('ip') == ip for r in db.active_blocks()):
+        raise Refused('%s is already blocked' % ip)
+    p = dict(action='block_ip', params=dict(ip=ip), target=ip, label=ACTIONS['block_ip'][0], reversible=True,
+             demo=False, alert_id=None, rule_id='', blocked='')
+    p['preview'] = preview(p)
+    rid = db.add_response(None, p, reason or 'Added to blocklist by hand')
+    db.review_response(rid, True, 'Local Admin', 'Blocklist')
+    return rid, run_request(rid)
+
+
 def undo_request(rid):
     r = db.response_request(rid)
     if r['status'] != 'Executed':

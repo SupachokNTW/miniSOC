@@ -330,7 +330,7 @@ SILENT_MINUTES = 20      # Sysmon normally logs something every few minutes
 
 
 class Main(QMainWindow):
-    PAGES = ['Overview', 'Events', 'Alerts', 'Incidents', 'Response', 'Activity', 'Coverage', 'Tuning']
+    PAGES = ['Overview', 'Events', 'Alerts', 'Incidents', 'Response', 'IP Blocklist', 'Activity', 'Coverage', 'Tuning']
 
     def __init__(self):
         super().__init__()
@@ -431,7 +431,7 @@ class Main(QMainWindow):
         right.addWidget(self.stack, 1)
         root.addLayout(right, 1)
 
-        for builder in (self._overview, self._events, self._alerts, self._incidents, self._responses,
+        for builder in (self._overview, self._events, self._alerts, self._incidents, self._responses, self._blocklist,
                         self._activity, self._coverage, self._tuning):
             self.stack.addWidget(builder())
         self.nav.currentRowChanged.connect(self._goto)
@@ -563,6 +563,15 @@ class Main(QMainWindow):
         self.btn_approve = button('Approve && run', lambda: self.review(True))
         return page(self.resp_note, split, row(self.btn_approve, button('Reject', lambda: self.review(False), 'danger'),
                                                button('Undo selected', self.undo_response, 'ghost'), None))
+
+    def _blocklist(self):
+        note = QLabel('IPs currently blocked in Windows Firewall (inbound + outbound) by MiniSOC, automatic or by hand. '
+                      'Unblock removes the firewall rule. New blocks use the expiry set on the Tuning page.')
+        note.setObjectName('Muted')
+        note.setWordWrap(True)
+        self.blocktab = DataTable(['ID', 'IP', 'Blocked', 'Expires', 'Mode', 'Reason'])
+        return page(note, self.blocktab, row(button('Block IP…', self.block_ip),
+                                             button('Unblock selected', self.unblock_ip, 'danger'), None))
 
     def _activity(self):
         self.activitytab = DataTable(['Time', 'Actor', 'Action', 'Details'], key_col=None)
@@ -714,6 +723,9 @@ class Main(QMainWindow):
                                     'off': 'Auto-response is OFF: every action waits for your approval.'}.get(mode, '')
                                    + '  Actions need MiniSOC to run as Administrator.')
             self.show_response()
+        elif name == 'IP Blocklist':
+            self.blocktab.load([[r['id'], r['target'], self.t(r['executed_utc']), self.t(r['expires_utc']) or 'never',
+                                 r['mode'] or 'manual', r['reason'] or ''] for r in db.active_blocks()])
         elif name == 'Activity':
             self.activitytab.load([[self.t(r['created_utc']), r['actor'], r['action'], r['details']] for r in db.activities(order)])
         elif name == 'Coverage':
@@ -1044,6 +1056,21 @@ class Main(QMainWindow):
             return
         if QMessageBox.question(self, 'Undo', 'Undo "%s \u2192 %s"?' % (r['action'], r['target'])) == QMessageBox.Yes:
             self.run_task(response.undo_request, lambda res: (self.notify('MiniSOC undo', '#%s: %s' % (rid, res[1])), self.refresh()), rid)
+
+    def block_ip(self):
+        d = Dialog('Block IP', [('IP address', 'text', []), ('Reason', 'text', [])], self)
+        if d.exec() and d.value('IP address'):
+            self.run_task(response.block_ip_manual,
+                          lambda res: (QMessageBox.information(self, 'Block IP', 'Request #%s: %s' % res), self.refresh()),
+                          d.value('IP address'), d.value('Reason'))
+
+    def unblock_ip(self):
+        rid = self.selected(self.blocktab, 'Select a blocked IP first.')
+        if rid is None:
+            return
+        r = db.response_request(rid)
+        if QMessageBox.question(self, 'Unblock', 'Remove the firewall block on %s?' % r['target']) == QMessageBox.Yes:
+            self.run_task(response.undo_request, lambda res: (self.notify('MiniSOC unblock', '%s: %s' % (r['target'], res[1])), self.refresh()), rid)
 
     def release_isolation(self):
         rid = db.isolation_active()

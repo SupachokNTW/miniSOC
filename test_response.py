@@ -263,6 +263,17 @@ class AutoResponse(unittest.TestCase):
         self.assertEqual(r.undo_request(rid)[0], 'Undone')
         self.assertEqual(db.response_request(rid)['status'], 'Undone')
 
+    def test_blocklist_add_and_unblock(self):
+        rid, status = r.block_ip_manual('45.33.32.156', 'scanner')
+        self.assertEqual(status, 'Executed')
+        self.assertEqual([b['id'] for b in db.active_blocks()], [rid])
+        with self.assertRaises(r.Refused):
+            r.block_ip_manual('45.33.32.156')                    # no duplicate rule of the same name
+        with self.assertRaises(r.Refused):
+            r.block_ip_manual('127.0.0.1')
+        self.assertEqual(r.undo_request(rid)[0], 'Undone')
+        self.assertEqual(db.active_blocks(), [])
+
     def test_block_expiry(self):
         plan = r.plan_for('block_ip', dict(channel='Security', event_id=4625, source_ip='45.33.32.156'))
         rid = db.add_response(None, plan, 'test')
