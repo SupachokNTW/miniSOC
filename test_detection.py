@@ -53,6 +53,26 @@ class AuthRules(Base):
             self.add(event_id=4625, sec=n, username='PC1\\alice')
         self.assertIn('SUCCESS_AFTER_FAILURES', self.add(event_id=4624, sec=10, username='PC1\\alice'))
 
+    def test_winrm_shell_is_high(self):
+        r = self.add('Sysmon', 1, process='C:\\Windows\\System32\\wsmprovhost.exe', username='PC1\\bob',
+                     parent_process='C:\\Windows\\System32\\svchost.exe', command_line='wsmprovhost.exe -Embedding')
+        self.assertEqual(r['REMOTE_SHELL_WINRM']['severity'], 'High')
+        r = self.add('Sysmon', 1, process='C:\\Windows\\System32\\whoami.exe', username='PC1\\bob',
+                     parent_process='C:\\Windows\\System32\\wsmprovhost.exe', command_line='whoami /all')
+        self.assertIn('whoami /all', r['REMOTE_SHELL_WINRM']['summary'])
+
+    def test_winrm_shell_after_brute_force_is_critical(self):
+        for n in range(6):
+            self.add(event_id=4625, sec=n, username='labuser', source_ip='192.168.86.129')   # 4625 often has no domain
+        self.add(event_id=4624, sec=8, username='PC1\\labuser', source_ip='192.168.86.129', logon_type='3')
+        r = self.add('Sysmon', 1, sec=10, process='C:\\Windows\\System32\\wsmprovhost.exe', username='PC1\\labuser',
+                     parent_process='C:\\Windows\\System32\\svchost.exe')
+        self.assertEqual(r['REMOTE_SHELL_WINRM']['severity'], 'Critical')
+        self.assertIn('192.168.86.129', r['REMOTE_SHELL_WINRM']['summary'])
+
+    def test_ordinary_process_is_not_winrm(self):
+        self.assertNotIn('REMOTE_SHELL_WINRM', self.proc('whoami /all', username='PC1\\bob'))
+
     def test_password_spray(self):
         hits = {}
         for n in range(5):
@@ -199,6 +219,25 @@ class OtherChannels(Base):
         r = self.add('PowerShell', 4104, command_line='Get-Something', level='Warning')
         self.assertEqual(r['POWERSHELL_MALICIOUS_SCRIPT']['severity'], 'Medium')
         self.assertNotIn('POWERSHELL_MALICIOUS_SCRIPT', self.add('PowerShell', 4104, command_line='Get-ChildItem C:\\', level='Verbose'))
+
+    def test_powershell_warning_signed_module_is_not_flagged(self):
+        # PowerShell logs its own signed modules at Warning level; a module load must not flood as an alert
+        self.assertNotIn('POWERSHELL_MALICIOUS_SCRIPT',
+                         self.add('PowerShell', 4104, command_line='#requires -version 3.0', level='Warning',
+                                  target='C:\\Program Files\\WindowsPowerShell\\Modules\\PSReadLine\\PSReadLine.psm1'))
+        # but a Warning script written to a user-writable path is still flagged
+        self.assertEqual('Medium',
+                         self.add('PowerShell', 4104, command_line='something odd', level='Warning',
+                                  target='C:\\Users\\labuser\\AppData\\Local\\Temp\\x.ps1')['POWERSHELL_MALICIOUS_SCRIPT']['severity'])
+
+    def test_powershell_trusted_paths_are_prefixes_not_substrings(self):
+        self.assertNotIn('POWERSHELL_MALICIOUS_SCRIPT',
+                         self.add('PowerShell', 4104, command_line='x', level='Warning',
+                                  target='C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules\\Storage\\Storage.psm1'))
+        for user_writable in ('C:\\Users\\bob\\Documents\\WindowsPowerShell\\Modules\\evil\\evil.psm1',
+                              'C:\\Users\\bob\\Downloads\\program files\\evil.ps1'):
+            self.assertIn('POWERSHELL_MALICIOUS_SCRIPT',
+                          self.add('PowerShell', 4104, command_line='x', level='Warning', target=user_writable), user_writable)
 
     def test_suspicious_service(self):
         self.assertEqual(self.add('System', 7045, target='upd', command_line='cmd.exe /c powershell -enc AAAA')['SERVICE_INSTALLED']['severity'], 'Critical')

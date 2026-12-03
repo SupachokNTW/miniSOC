@@ -197,6 +197,24 @@ def _reg(path, name):
         return None
 
 
+FW_PROFILES = (('Domain', 'DomainProfile'), ('Private', 'StandardProfile'), ('Public', 'PublicProfile'))
+
+
+def firewall_off():
+    """Windows Firewall profiles that are turned OFF ([] = all on, None = cannot tell, e.g. not Windows).
+    Read from the registry (fast, language-independent); a Group Policy value overrides the local one."""
+    if platform.system() != 'Windows':
+        return None
+    off = []
+    for name, key in FW_PROFILES:
+        v = _reg('SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\' + key, 'EnableFirewall')
+        if v is None:
+            v = _reg('SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\' + key, 'EnableFirewall')
+        if v == 0:
+            off.append(name)
+    return off
+
+
 def is_admin():
     try:
         import ctypes
@@ -232,6 +250,11 @@ def health():
     sb = _reg(r'Software\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging', 'EnableScriptBlockLogging')
     rows.append(('Registry', 'PowerShell Script Block Logging (4104)', 'OK' if sb == 1 else 'Missing', 'enabled' if sb == 1 else 'disabled',
                  '' if sb == 1 else 'Run enable_auditing.bat'))
+    off = firewall_off()
+    rows.append(('Firewall', 'Windows Firewall on (Block IP / isolation need it)',
+                 'Unknown' if off is None else ('Warning' if off else 'OK'),
+                 'unknown' if off is None else ('OFF for ' + ', '.join(off) if off else 'on for Domain, Private, Public'),
+                 'IP Blocklist page > Turn Windows Firewall on' if off else ''))
     size = _reg(r'SYSTEM\CurrentControlSet\Services\EventLog\Security', 'MaxSize')
     mb = (size or 0) // (1024 * 1024)
     rows.append(('Log size', 'Security log max size', 'OK' if mb >= 128 else 'Warning', '%d MB' % mb if size else 'default (20 MB)',

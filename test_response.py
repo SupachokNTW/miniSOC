@@ -263,6 +263,42 @@ class AutoResponse(unittest.TestCase):
         self.assertEqual(r.undo_request(rid)[0], 'Undone')
         self.assertEqual(db.response_request(rid)['status'], 'Undone')
 
+    def test_manual_approval_runs_live_even_in_dry_run(self):
+        # dry-run governs only the automatic path; a hand-approved action must still execute and show up
+        db.set_setting('auto_response', 'dry-run')
+        plan = r.plan_for('block_ip', dict(channel='Security', event_id=4625, source_ip='45.33.32.156'))
+        rid = db.add_response(None, plan, 'test')
+        db.review_response(rid, True, 'me', '')
+        self.assertEqual(r.run_request(rid), 'Executed')
+        self.assertEqual([b['id'] for b in db.active_blocks()], [rid])
+        self.assertTrue(any('advfirewall' in ' '.join(c) for c in self.cmds))
+
+    def test_winrm_reconnect_is_killed_again(self):
+        r.image_of = lambda pid: 'C:\\Windows\\System32\\wsmprovhost.exe'
+        t0 = datetime(2026, 12, 3, 8, 0, tzinfo=timezone.utc)
+        n = iter(range(1000, 2000))
+
+        def ev(sec, **f):
+            return dict(record_id=next(n), time_utc=(t0 + timedelta(seconds=sec)).isoformat(), **f)
+
+        def run(events):
+            sink = []
+            db.ingest_many(events, sink)
+            self.cmds.clear()
+            r.auto_respond(sink)
+            return [c for c in self.cmds if c[0] == 'taskkill']
+
+        host = 'C:\\Windows\\System32\\wsmprovhost.exe'
+        brute = [ev(i, channel='Security', event_id=4625, username='labuser', source_ip='192.168.86.129') for i in range(6)]
+        shell = lambda sec, pid, guid: ev(sec, channel='Sysmon', event_id=1, process=host, process_guid=guid, username='PC1\\labuser',
+                                          parent_process='C:\\Windows\\System32\\svchost.exe', data_json=json.dumps({'ProcessId': str(pid)}))
+        self.assertEqual(run(brute + [shell(10, 1001, '{S1}')]), [['taskkill', '/PID', '1001', '/T', '/F']])
+        self.assertEqual(run([shell(120, 2002, '{S2}')]), [['taskkill', '/PID', '2002', '/T', '/F']])     # reconnect: new session
+        # a Critical alert raised on a command inside the shell ends the session host (the parent), not the command
+        cmd = ev(200, channel='Sysmon', event_id=1, process='C:\\Windows\\System32\\whoami.exe', parent_process=host, parent_guid='{S3}',
+                 username='PC1\\labuser', command_line='whoami /all', data_json=json.dumps({'ProcessId': '3003', 'ParentProcessId': '3000'}))
+        self.assertEqual(run([cmd]), [['taskkill', '/PID', '3000', '/T', '/F']])
+
     def test_blocklist_add_and_unblock(self):
         rid, status = r.block_ip_manual('45.33.32.156', 'scanner')
         self.assertEqual(status, 'Executed')
@@ -311,6 +347,57 @@ class AutoResponse(unittest.TestCase):
         self.assertTrue(done)
         self.assertEqual({d[1] for d in done}, {'Simulated'})
         self.assertEqual(self.cmds, [])
+
+
+class Firewall(unittest.TestCase):
+    """Blocks are useless while Windows Firewall is off - MiniSOC must say so."""
+
+    def setUp(self):
+        import windows_collector as wc
+        self.wc = wc
+        self.cmds = []
+        self.saved = (r.WINDOWS, r._run, r.is_admin, wc.firewall_off)
+        r.WINDOWS, r.is_admin = True, (lambda: True)
+        r._run = lambda args: self.cmds.append(list(args)) or 'OK'
+        r._local_cache.update(t=r.now(), ips=set())
+
+    def tearDown(self):
+        r.WINDOWS, r._run, r.is_admin, self.wc.firewall_off = self.saved
+
+    def block(self):
+        return r.execute(dict(action='block_ip', params=dict(ip='45.33.32.156'), label='', target='', demo=False), 'live', 24)
+
+    def test_block_warns_when_firewall_off(self):
+        self.wc.firewall_off = lambda: ['Private', 'Public']
+        status, text, _, _ = self.block()
+        self.assertEqual(status, 'Executed')
+        self.assertIn('Windows Firewall is OFF (Private, Public)', text)
+
+    def test_block_silent_when_firewall_on(self):
+        self.wc.firewall_off = lambda: []
+        self.assertNotIn('WARNING', self.block()[1])
+
+    def test_firewall_on_command(self):
+        self.assertIn('now on', r.firewall_on())
+        self.assertEqual(self.cmds, [['netsh', 'advfirewall', 'set', 'allprofiles', 'state', 'on']])
+
+    def test_registry_reading_and_policy_override(self):
+        wc = self.wc
+        saved = (wc._reg, wc.platform.system)
+        local = {'DomainProfile': 1, 'StandardProfile': 0, 'PublicProfile': 0}
+        policy = {'PublicProfile': 1}                     # Group Policy forces Public on
+        def reg(path, name):
+            key = path.rsplit('\\', 1)[1]
+            return (policy if 'Policies' in path else local).get(key)
+        try:
+            wc._reg, wc.platform.system = reg, lambda: 'Windows'
+            self.assertEqual(wc.firewall_off(), ['Private'])
+            local['StandardProfile'] = 1
+            self.assertEqual(wc.firewall_off(), [])
+            wc.platform.system = lambda: 'Linux'
+            self.assertIsNone(wc.firewall_off())         # not Windows: unknown, never a false alarm
+        finally:
+            wc._reg, wc.platform.system = saved
 
 
 if __name__ == '__main__':

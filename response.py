@@ -47,6 +47,7 @@ AUTO_POLICY = {
     'RANSOM_NOTE': ('kill_process', 'isolate_host'),
     'LSASS_ACCESS': ('kill_process',),
     'CREDENTIAL_DUMP_COMMAND': ('kill_process',),
+    'REMOTE_SHELL_WINRM': ('kill_winrm',),       # Critical only when the shell follows failed logons: ends the session
 }
 
 PROTECTED_IMAGES = {
@@ -63,7 +64,7 @@ RUN_KEYS = re.compile(r'\\software\\(wow6432node\\)?microsoft\\windows\\currentv
 
 RULE_ACTIONS = {    # what to suggest for each rule (manual)
     'FAILED_LOGIN_BURST': ['block_ip'], 'PASSWORD_SPRAY': ['block_ip'], 'ANOMALY_NEW_RDP_SOURCE': ['block_ip', 'disable_account'],
-    'SUCCESS_AFTER_FAILURES': ['block_ip', 'disable_account'], 'ACCOUNT_CREATED': ['disable_account'],
+    'SUCCESS_AFTER_FAILURES': ['block_ip', 'disable_account'], 'REMOTE_SHELL_WINRM': ['kill_winrm', 'disable_account'], 'ACCOUNT_CREATED': ['disable_account'],
     'C2_BEACONING': ['kill_process', 'block_ip', 'isolate_host'], 'SCRIPT_HOST_NETWORK': ['kill_process', 'block_ip'],
     'ANOMALY_NEW_NET_PROCESS': ['kill_process', 'block_ip'],
     'LSASS_ACCESS': ['kill_process', 'quarantine_file'], 'CREDENTIAL_DUMP_COMMAND': ['kill_process'],
@@ -186,6 +187,9 @@ def _pid(data, *keys):
 def plan_for(action, ev, alert=None):
     """Build one plan from an event row (sqlite Row or dict). Returns dict or None if not applicable."""
     ev = dict(ev) if ev is not None else {}
+    if action == 'kill_winrm':      # end the WinRM session: the event's own process if it is the host, else its parent
+        host = re.split(r'[\\/]', ev.get('process') or '')[-1].lower() == 'wsmprovhost.exe'
+        return plan_for('kill_process' if host else 'kill_parent', ev, alert)
     data = {}
     try:
         data = json.loads(ev.get('data_json') or '{}')
@@ -431,7 +435,22 @@ def _block(k, ttl_hours):
             pass
         raise
     expires = (now() + timedelta(hours=ttl_hours)).isoformat(timespec='seconds') if ttl_hours else None
-    return 'Blocked %s inbound and outbound%s' % (ip, (' until ' + expires) if expires else ''), dict(rule=name, expires=expires)
+    return 'Blocked %s inbound and outbound%s%s' % (ip, (' until ' + expires) if expires else '', firewall_warning()), \
+        dict(rule=name, expires=expires)
+
+
+def firewall_warning():
+    """Text to append to a block result when the rule cannot take effect because the firewall is off."""
+    from windows_collector import firewall_off
+    off = firewall_off()
+    return ('\nWARNING: Windows Firewall is OFF (%s) - this block has NO effect until the firewall is turned on '
+            '(IP Blocklist page > Turn Windows Firewall on).' % ', '.join(off)) if off else ''
+
+
+def firewall_on():
+    _run(['netsh', 'advfirewall', 'set', 'allprofiles', 'state', 'on'])
+    db.log('Firewall turned on', 'Windows Firewall enabled for all profiles')
+    return 'Windows Firewall is now on for all profiles - MiniSOC blocks take effect.'
 
 
 def _unblock(u):
@@ -616,8 +635,10 @@ def run_request(rid):
     if p['action'] == 'isolate_host' and db.isolation_active():
         db.finish_response(rid, 'Refused', 'Computer is already isolated', None, None)
         return 'Refused'
-    mode, ttl = settings()
-    status, text, undo_params, expires = execute(p, 'dry-run' if mode == 'dry-run' else 'live', ttl)
+    # A human explicitly clicked Approve & run (or typed an IP into Block IP), so this executes for real.
+    # The dry-run / off setting governs only the automatic path (auto_respond), never a hand-approved action.
+    _, ttl = settings()
+    status, text, undo_params, expires = execute(p, 'live', ttl)
     db.finish_response(rid, status, text, undo_params, expires)
     return status
 

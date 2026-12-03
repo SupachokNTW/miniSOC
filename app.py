@@ -4,7 +4,7 @@ import platform
 import sys
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
@@ -165,14 +165,22 @@ class RespondDialog(QDialog):
         info.setObjectName('Muted')
         v.addWidget(info)
         self.list = QListWidget()
+        # The default check box is nearly invisible on the dark theme, and clicking the text only selected the row,
+        # so OK queued nothing. Draw a clear box and let a click anywhere on the row tick / untick it.
+        self.list.setStyleSheet('QListWidget::indicator{width:18px;height:18px;border:2px solid #8aa4c8;border-radius:4px;background:#111827}'
+                                'QListWidget::indicator:checked{background:#3b82f6;border-color:#3b82f6}'
+                                'QListWidget::item:disabled{color:#6e7681}')
         for p in plans:
             it = QListWidgetItem('%s  \u2192  %s\n      %s' % (p['label'], p['target'], p['preview']))
+            it.setFlags(it.flags() & ~Qt.ItemIsUserCheckable)        # toggled by toggle() below, not by Qt
             if p['blocked']:
-                it.setFlags(it.flags() & ~Qt.ItemIsEnabled & ~Qt.ItemIsUserCheckable)
+                it.setFlags(it.flags() & ~Qt.ItemIsEnabled)
             else:
-                it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
                 it.setCheckState(Qt.Unchecked)
             self.list.addItem(it)
+        self.list.itemClicked.connect(self.toggle)
+        space = QShortcut(QKeySequence(Qt.Key_Space), self.list, context=Qt.WidgetShortcut)    # keyboard users can tick too
+        space.activated.connect(lambda: self.list.currentItem() and self.toggle(self.list.currentItem()))
         if not plans:
             self.list.addItem('No automatic action fits this evidence. Use "Record manual action" to log what you did.')
         v.addWidget(self.list, 1)
@@ -185,9 +193,14 @@ class RespondDialog(QDialog):
         buttons.rejected.connect(self.reject)
         v.addWidget(buttons)
 
+    def toggle(self, it):
+        i = self.list.row(it)
+        if i < len(self.plans) and not self.plans[i]['blocked']:
+            it.setCheckState(Qt.Unchecked if it.checkState() == Qt.Checked else Qt.Checked)
+
     def chosen(self):
         return [self.plans[i] for i in range(min(self.list.count(), len(self.plans)))
-                if self.list.item(i).flags() & Qt.ItemIsUserCheckable and self.list.item(i).checkState() == Qt.Checked]
+                if not self.plans[i]['blocked'] and self.list.item(i).checkState() == Qt.Checked]
 
 
 class HealthWorker(QThread):
@@ -570,7 +583,20 @@ class Main(QMainWindow):
         note.setObjectName('Muted')
         note.setWordWrap(True)
         self.blocktab = DataTable(['ID', 'IP', 'Blocked', 'Expires', 'Mode', 'Reason'])
-        return page(note, self.blocktab, row(button('Block IP…', self.block_ip),
+        self.fw_banner = QFrame()
+        self.fw_banner.setObjectName('FwBanner')
+        self.fw_banner.setStyleSheet('#FwBanner{background:#3d1416;border:1px solid #f85149;border-radius:10px}')
+        fl = QHBoxLayout(self.fw_banner)
+        fl.setContentsMargins(16, 10, 16, 10)
+        self.fw_lbl = QLabel('')
+        self.fw_lbl.setStyleSheet('color:#ffdcd7;font-weight:600')
+        self.fw_lbl.setWordWrap(True)
+        fl.addWidget(self.fw_lbl, 1)
+        fl.addWidget(button('Turn Windows Firewall on', self.firewall_on, 'danger'))
+        self.fw_banner.hide()
+        self.fw_state = QLabel('')
+        self.fw_state.setObjectName('Muted')
+        return page(note, self.fw_banner, self.fw_state, self.blocktab, row(button('Block IP…', self.block_ip),
                                              button('Unblock selected', self.unblock_ip, 'danger'), None))
 
     def _activity(self):
@@ -724,6 +750,7 @@ class Main(QMainWindow):
                                    + '  Actions need MiniSOC to run as Administrator.')
             self.show_response()
         elif name == 'IP Blocklist':
+            self.refresh_firewall()
             self.blocktab.load([[r['id'], r['target'], self.t(r['executed_utc']), self.t(r['expires_utc']) or 'never',
                                  r['mode'] or 'manual', r['reason'] or ''] for r in db.active_blocks()])
         elif name == 'Activity':
@@ -1008,6 +1035,9 @@ class Main(QMainWindow):
                 db.request_response(iid, m.value('Action'), m.value('Reason'))
         elif result:
             chosen = d.chosen()
+            if plans and not chosen:
+                QMessageBox.information(self, 'Respond', 'Nothing was ticked, so nothing was queued.\n'
+                                        'Click an action in the list to tick it, then press OK.')
             for p in chosen:
                 db.add_response(iid, p, d.reason.text() or 'Requested from %s' % title)
             if chosen:
@@ -1057,12 +1087,33 @@ class Main(QMainWindow):
         if QMessageBox.question(self, 'Undo', 'Undo "%s \u2192 %s"?' % (r['action'], r['target'])) == QMessageBox.Yes:
             self.run_task(response.undo_request, lambda res: (self.notify('MiniSOC undo', '#%s: %s' % (rid, res[1])), self.refresh()), rid)
 
+    def refresh_firewall(self):
+        from windows_collector import firewall_off
+        off = firewall_off()
+        if off:
+            self.fw_lbl.setText('Windows Firewall is OFF (%s). Blocks listed here are NOT enforced - '
+                                'the blocked IPs can still connect until the firewall is turned on.' % ', '.join(off))
+        self.fw_banner.setVisible(bool(off))
+        self.fw_state.setText('Windows Firewall: ON for all profiles - blocks are enforced.' if off == [] else '')
+        self.fw_state.setVisible(off == [])
+        return off
+
+    def firewall_on(self):
+        if QMessageBox.question(self, 'Windows Firewall', 'Turn Windows Firewall on for all profiles (Domain, Private, Public)?\n\n'
+                                'Allowed services keep working; MiniSOC blocks start taking effect.') == QMessageBox.Yes:
+            self.run_task(response.firewall_on, lambda res: (QMessageBox.information(self, 'Windows Firewall', res), self.refresh()))
+
     def block_ip(self):
         d = Dialog('Block IP', [('IP address', 'text', []), ('Reason', 'text', [])], self)
         if d.exec() and d.value('IP address'):
-            self.run_task(response.block_ip_manual,
-                          lambda res: (QMessageBox.information(self, 'Block IP', 'Request #%s: %s' % res), self.refresh()),
-                          d.value('IP address'), d.value('Reason'))
+            def done(res):
+                msg = 'Request #%s: %s' % res
+                if res[1] == 'Executed' and self.refresh_firewall():
+                    msg += '\n\nWARNING: Windows Firewall is OFF, so this block has NO effect yet. ' \
+                           'Press "Turn Windows Firewall on" on this page.'
+                QMessageBox.information(self, 'Block IP', msg)
+                self.refresh()
+            self.run_task(response.block_ip_manual, done, d.value('IP address'), d.value('Reason'))
 
     def unblock_ip(self):
         rid = self.selected(self.blocktab, 'Select a blocked IP first.')

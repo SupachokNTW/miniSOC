@@ -14,6 +14,7 @@ Correlation of alerts into incidents and de-duplication happen in database.py.
 evaluate(conn, e) works on the normalised event dict produced by event_catalog.
 """
 import ipaddress
+import os
 import re
 import sqlite3
 import statistics
@@ -267,6 +268,40 @@ def _office_spawns_shell(c, e):
         return dict(summary='%s started %s: %s' % (p, child, e.get('command_line') or ''), key=p + '>' + child)
 
 
+def _user_match(u):
+    """SQL condition + args matching an account written either as DOMAIN\\name or name."""
+    name = low(u).split('\\')[-1]
+    return '(lower(username) IN (?, ?) OR lower(username) LIKE ?)', (low(u), name, '%\\' + name)
+
+
+@rule('REMOTE_SHELL_WINRM', 'High', 'T1021.006', 'Remote shell over WinRM (PowerShell remoting)', PROC)
+def _remote_shell_winrm(c, e):
+    # wsmprovhost.exe hosts every WinRM / Enter-PSSession / evil-winrm session and is the parent of each external
+    # command typed there. Cmdlets (copy, Set-Content...) run inside it, so catching the session start matters.
+    proc, parent = base(e.get('process')), base(e.get('parent_process'))
+    if proc == 'wsmprovhost.exe':
+        what = 'WinRM remote shell opened'
+    elif parent == 'wsmprovhost.exe':
+        what = 'Command run through a WinRM remote shell: %s' % (e.get('command_line') or proc)[:200]
+    else:
+        return None
+    u = e.get('username') or e.get('subject_user') or ''
+    if is_system_account(u):
+        return None
+    cond, args = _user_match(u)
+    fails = c.execute("SELECT COUNT(*) FROM events WHERE channel='Security' AND event_id=4625 AND time_utc>=? AND " + cond,
+                      (ago(e, minutes=60),) + args).fetchone()[0]
+    ip = c.execute("SELECT source_ip FROM events WHERE channel='Security' AND event_id=4624 AND source_ip!='' AND time_utc>=? AND "
+                   + cond + ' ORDER BY time_utc DESC LIMIT 1', (ago(e, minutes=10),) + args).fetchone()
+    src = (' from ' + ip[0]) if ip and ip[0] else ''
+    # one alert per session (the wsmprovhost GUID), so a reconnect is a new alert and gets answered again
+    key = low(u) + '|' + low(e.get('process_guid') if proc == 'wsmprovhost.exe' else e.get('parent_guid'))
+    if fails >= 3:      # guessed the password, then took a shell: an intrusion, not an admin at work
+        return dict(summary='%s for %s%s after %d failed logons (likely brute-forced)' % (what, u, src, fails),
+                    severity='Critical', key=key)
+    return dict(summary='%s for %s%s' % (what, u, src), key=key)
+
+
 ENC = re.compile(r'\s-(e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+[a-z0-9+/=]{16,}', re.I)
 
 
@@ -468,6 +503,15 @@ PS_BAD = [
     (r'set-mppreference.*-disable|add-mppreference.*-exclusion', 'Defender tampering', 'High', 'T1562.001'),
 ]
 
+# Script blocks shipped under these locations are signed Microsoft / vendor modules. PowerShell logs many of
+# them at level Warning, which otherwise floods the console with a false positive on every module load.
+# Matched as path PREFIXES of admin-only folders: a "contains" match let user-writable paths such as
+# ...\Documents\WindowsPowerShell\Modules or ...\Downloads\program files\ pass as trusted.
+_SYSROOT = (os.environ.get('SystemRoot') or 'C:\\Windows').lower().rstrip('\\')
+PS_TRUSTED = tuple(p.lower().rstrip('\\') + '\\' for p in (
+    _SYSROOT + '\\system32\\windowspowershell', _SYSROOT + '\\syswow64\\windowspowershell', _SYSROOT + '\\winsxs',
+    os.environ.get('ProgramFiles') or 'C:\\Program Files', os.environ.get('ProgramFiles(x86)') or 'C:\\Program Files (x86)'))
+
 
 @rule('POWERSHELL_MALICIOUS_SCRIPT', 'High', 'T1059.001', 'Malicious PowerShell script content', [('PowerShell', 4104)])
 def _powershell_malicious_script(c, e):
@@ -476,7 +520,9 @@ def _powershell_malicious_script(c, e):
         if re.search(pat, text, re.S):
             return dict(summary='PowerShell script: %s (%s) - %s' % (label, tech, (e.get('command_line') or '')[:200].replace('\n', ' ')),
                         severity=sev, key=label + '|' + (e.get('process_guid') or ''))
-    if e.get('level') == 'Warning':      # PowerShell itself flags known-suspicious script blocks at level Warning
+    # PowerShell also flags its own signed modules at Warning level; trust that flag only when the script is
+    # not a module loaded from a system / Program Files path (e.target is the 4104 Path field).
+    if e.get('level') == 'Warning' and not low(e.get('target')).strip('"').startswith(PS_TRUSTED):
         return dict(summary='PowerShell flagged a suspicious script block: %s' % (e.get('command_line') or '')[:200].replace('\n', ' '),
                     severity='Medium', key='warning|' + (e.get('process_guid') or ''))
 
